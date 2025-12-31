@@ -109,6 +109,33 @@ class ProviderSettings:
         for sampler in samplers:
             self.samplers[sampler.name] = sampler
 
+    # Property accessors for common settings (for compatibility with ToolAgents examples)
+    @property
+    def temperature(self) -> float:
+        """Get the temperature setting."""
+        if "temperature" in self.samplers:
+            return self.samplers["temperature"].get_value()
+        return 1.0
+
+    @temperature.setter
+    def temperature(self, value: float):
+        """Set the temperature setting."""
+        if "temperature" in self.samplers:
+            self.samplers["temperature"].set_value(value)
+
+    @property
+    def top_p(self) -> float:
+        """Get the top_p setting."""
+        if "top_p" in self.samplers:
+            return self.samplers["top_p"].get_value()
+        return 1.0
+
+    @top_p.setter
+    def top_p(self, value: float):
+        """Set the top_p setting."""
+        if "top_p" in self.samplers:
+            self.samplers["top_p"].set_value(value)
+
     def set(self, setting_key: str, setting_value: Any):
         if hasattr(self, setting_key):
             setattr(self, setting_key, setting_value)

@@ -202,6 +202,25 @@ class FunctionTool:
             "input_schema": function["parameters"],
         }
 
+    def enable_confirmation(self, description: typing.Optional[str] = None) -> "FunctionTool":
+        """Enable confirmation for this tool."""
+        self.require_confirmation = True
+        if description:
+            self.confirmation_description = description
+        return self
+
+    def disable_confirmation(self) -> "FunctionTool":
+        """Disable confirmation for this tool."""
+        self.require_confirmation = False
+        return self
+
+    def set_confirmation_handler(
+        self, handler: Callable[[ConfirmationRequest], None]
+    ) -> "FunctionTool":
+        """Set the handler for confirmation requests."""
+        self.confirmation_handler = handler
+        return self
+
     def execute(self, parameters: Dict[str, Any]) -> Any:
         """
         Execute the function tool with the given parameters.
