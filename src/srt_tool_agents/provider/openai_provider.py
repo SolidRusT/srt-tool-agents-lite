@@ -1,0 +1,529 @@
+"""
+OpenAI-compatible API provider.
+Works with OpenAI, vLLM, and any OpenAI-compatible endpoint.
+Adapted from ToolAgents by Maximilian Winter.
+"""
+
+import datetime
+import json
+import uuid
+from copy import copy
+from typing import Any, AsyncGenerator, Dict, Generator, List, Optional
+
+from openai import AsyncOpenAI, OpenAI
+
+from ..function_tool import FunctionTool
+from ..messages.chat_message import (
+    BinaryStorageType,
+    ChatMessage,
+    ChatMessageRole,
+    TextContent,
+    ToolCallContent,
+    ToolCallResultContent,
+)
+from .llm_provider import (
+    AsyncChatAPIProvider,
+    ChatAPIProvider,
+    ProviderSettings,
+    SamplerSetting,
+    StreamingChatMessage,
+)
+
+
+class OpenAIMessageConverter:
+    """Converts between ChatMessage format and OpenAI API format."""
+
+    def __init__(self, without_tool_call_content: bool = True):
+        self.without_tool_call_content = without_tool_call_content
+
+    def prepare_request(
+        self,
+        model: str,
+        messages: List[ChatMessage],
+        settings: ProviderSettings = None,
+        tools: Optional[List[FunctionTool]] = None,
+    ) -> Dict[str, Any]:
+        """Prepare the request for the OpenAI API."""
+        other_messages = self.to_provider_format(messages)
+        open_ai_tools = [tool.to_openai_tool() for tool in tools] if tools else None
+
+        request_kwargs = settings.to_dict(
+            include=[
+                "temperature",
+                "top_p",
+                "max_tokens",
+                "tool_choice",
+                "extra_body",
+                "response_format",
+            ]
+        )
+        request_kwargs["model"] = model
+        request_kwargs["messages"] = other_messages
+        if open_ai_tools and len(open_ai_tools) > 0:
+            request_kwargs["tools"] = open_ai_tools
+        else:
+            request_kwargs.pop("tool_choice", None)
+        return request_kwargs
+
+    def to_provider_format(self, messages: List[ChatMessage]) -> List[Dict[str, Any]]:
+        """Convert ChatMessage list to OpenAI message format."""
+        converted_messages = []
+        for message in messages:
+            role = message.role.value
+            if role == ChatMessageRole.Custom.value:
+                role = message.additional_information["custom_role_name"]
+            new_content = []
+            tool_calls = []
+            for content in message.content:
+                if isinstance(content, TextContent):
+                    if len(content.content) > 0:
+                        new_content.append({"type": "text", "text": content.content})
+                elif hasattr(content, "storage_type"):  # BinaryContent
+                    if (
+                        "image" in content.mime_type
+                        and content.storage_type == BinaryStorageType.Url
+                    ):
+                        new_content.append(
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": content.content},
+                            }
+                        )
+                elif isinstance(content, ToolCallContent):
+                    tool_calls.append(
+                        {
+                            "id": content.tool_call_id,
+                            "function": {
+                                "name": content.tool_call_name,
+                                "arguments": json.dumps(content.tool_call_arguments),
+                            },
+                            "type": "function",
+                        }
+                    )
+                elif isinstance(content, ToolCallResultContent):
+                    converted_messages.append(
+                        {
+                            "tool_call_id": content.tool_call_id,
+                            "role": "tool",
+                            "name": content.tool_call_name,
+                            "content": content.tool_call_result,
+                        }
+                    )
+            if len(new_content) > 0:
+                if len(tool_calls) > 0:
+                    converted_messages.append(
+                        {"role": role, "content": new_content, "tool_calls": tool_calls}
+                    )
+                else:
+                    if len(new_content) == 1 and new_content[0]["type"] == "text":
+                        converted_messages.append(
+                            {"role": role, "content": new_content[0]["text"]}
+                        )
+                    else:
+                        converted_messages.append({"role": role, "content": new_content})
+            elif len(tool_calls) > 0:
+                if self.without_tool_call_content:
+                    converted_messages.append({"role": role, "tool_calls": tool_calls})
+                else:
+                    converted_messages.append(
+                        {"role": role, "content": "", "tool_calls": tool_calls}
+                    )
+        return converted_messages
+
+
+class OpenAIResponseConverter:
+    """Converts OpenAI API responses to ChatMessage format."""
+
+    def from_provider_response(self, response_data: Any) -> ChatMessage:
+        """Convert OpenAI response to ChatMessage."""
+        if (
+            hasattr(response_data, "model_extra")
+            and "error" in response_data.model_extra
+        ):
+            raise Exception(json.dumps(response_data.model_extra["error"]))
+
+        if response_data.choices[0].message.content is not None:
+            content = [TextContent(content=response_data.choices[0].message.content)]
+        else:
+            content = []
+
+        tool_calls = response_data.choices[0].message.tool_calls
+
+        additional_information = response_data.model_dump()
+        additional_information.pop("choices")
+
+        if tool_calls:
+            for tool_call in tool_calls:
+                try:
+                    arguments = json.loads(tool_call.function.arguments)
+                except json.JSONDecodeError as e:
+                    arguments = f"Exception during JSON decoding of arguments: {e}"
+                content.append(
+                    ToolCallContent(
+                        tool_call_id=tool_call.id,
+                        tool_call_name=tool_call.function.name,
+                        tool_call_arguments=arguments,
+                    )
+                )
+        return ChatMessage(
+            id=str(uuid.uuid4()),
+            role=ChatMessageRole.Assistant,
+            content=content,
+            created_at=datetime.datetime.now(),
+            updated_at=datetime.datetime.now(),
+            additional_information=additional_information,
+        )
+
+    def yield_from_provider(
+        self, stream_generator: Any
+    ) -> Generator[StreamingChatMessage, None, None]:
+        """Yield StreamingChatMessage from OpenAI streaming response."""
+        current_content = ""
+        current_tool_calls = []
+        alt_index = 0
+
+        for chunk in stream_generator:
+            delta = chunk.choices[0].delta
+
+            if delta.content:
+                current_content += delta.content
+                yield StreamingChatMessage(
+                    chunk=delta.content,
+                    is_tool_call=False,
+                    finished=False,
+                    finished_chat_message=None,
+                )
+
+            if delta.tool_calls:
+                for tool_call in delta.tool_calls:
+                    if not hasattr(tool_call, "index") or tool_call.index is None:
+                        tool_call.index = alt_index
+                        alt_index += 1
+                    if len(current_tool_calls) <= tool_call.index:
+                        if len(current_tool_calls) > 0:
+                            yield StreamingChatMessage(
+                                chunk="",
+                                is_tool_call=True,
+                                tool_call=ToolCallContent(
+                                    tool_call_id=current_tool_calls[-1]["function"]["id"],
+                                    tool_call_name=current_tool_calls[-1]["function"]["name"],
+                                    tool_call_arguments=json.loads(
+                                        current_tool_calls[-1]["function"]["arguments"]
+                                    ),
+                                ).model_dump(exclude_none=True),
+                                finished=False,
+                                finished_chat_message=None,
+                            )
+                        current_tool_calls.append(
+                            {
+                                "function": {
+                                    "id": tool_call.id,
+                                    "name": tool_call.function.name,
+                                    "arguments": "",
+                                }
+                            }
+                        )
+                        yield StreamingChatMessage(
+                            chunk="",
+                            is_tool_call=True,
+                            tool_call=ToolCallContent(
+                                tool_call_id=current_tool_calls[-1]["function"]["id"],
+                                tool_call_name=current_tool_calls[-1]["function"]["name"],
+                                tool_call_arguments=None,
+                            ).model_dump(exclude_none=True),
+                            finished=False,
+                            finished_chat_message=None,
+                        )
+
+                    if tool_call.function.arguments:
+                        current_tool_calls[tool_call.index]["function"][
+                            "arguments"
+                        ] += tool_call.function.arguments
+
+            if chunk.choices[0].finish_reason is not None:
+                contents = [TextContent(content=current_content)]
+                has_tool_call = False
+                if len(current_tool_calls) > 0:
+                    has_tool_call = True
+                    for tc in current_tool_calls:
+                        try:
+                            arguments = json.loads(tc["function"]["arguments"])
+                        except json.JSONDecodeError as e:
+                            arguments = f"Exception during JSON decoding: {e}"
+                        contents.append(
+                            ToolCallContent(
+                                tool_call_id=tc["function"]["id"],
+                                tool_call_name=tc["function"]["name"],
+                                tool_call_arguments=arguments,
+                            )
+                        )
+                additional_data = chunk.__dict__
+                additional_data.pop("choices")
+                if additional_data.get("usage") is not None:
+                    additional_data["usage"] = chunk.usage.model_dump()
+                else:
+                    additional_data.pop("usage", None)
+                finished_message = ChatMessage(
+                    id=str(uuid.uuid4()),
+                    role=ChatMessageRole.Assistant,
+                    content=contents,
+                    created_at=datetime.datetime.now(),
+                    updated_at=datetime.datetime.now(),
+                    additional_information=additional_data,
+                )
+                yield StreamingChatMessage(
+                    chunk="",
+                    is_tool_call=has_tool_call,
+                    tool_call=contents[-1].model_dump() if has_tool_call else None,
+                    finished=True,
+                    finished_chat_message=finished_message,
+                )
+
+    async def async_yield_from_provider(
+        self, stream_generator: Any
+    ) -> AsyncGenerator[StreamingChatMessage, None]:
+        """Async yield StreamingChatMessage from OpenAI streaming response."""
+        current_content = ""
+        current_tool_calls = []
+        alt_index = 0
+
+        async for chunk in await stream_generator:
+            delta = chunk.choices[0].delta
+
+            if delta.content:
+                current_content += delta.content
+                yield StreamingChatMessage(
+                    chunk=delta.content,
+                    is_tool_call=False,
+                    finished=False,
+                    finished_chat_message=None,
+                )
+
+            if delta.tool_calls:
+                for tool_call in delta.tool_calls:
+                    if not hasattr(tool_call, "index") or tool_call.index is None:
+                        tool_call.index = alt_index
+                        alt_index += 1
+                    if len(current_tool_calls) <= tool_call.index:
+                        if len(current_tool_calls) > 0:
+                            yield StreamingChatMessage(
+                                chunk="",
+                                is_tool_call=True,
+                                tool_call=ToolCallContent(
+                                    tool_call_id=current_tool_calls[-1]["function"]["id"],
+                                    tool_call_name=current_tool_calls[-1]["function"]["name"],
+                                    tool_call_arguments=json.loads(
+                                        current_tool_calls[-1]["function"]["arguments"]
+                                    ),
+                                ).model_dump(exclude_none=True),
+                                finished=False,
+                                finished_chat_message=None,
+                            )
+                        current_tool_calls.append(
+                            {
+                                "function": {
+                                    "id": tool_call.id,
+                                    "name": tool_call.function.name,
+                                    "arguments": "",
+                                }
+                            }
+                        )
+                        yield StreamingChatMessage(
+                            chunk="",
+                            is_tool_call=True,
+                            tool_call=ToolCallContent(
+                                tool_call_id=current_tool_calls[-1]["function"]["id"],
+                                tool_call_name=current_tool_calls[-1]["function"]["name"],
+                                tool_call_arguments=None,
+                            ).model_dump(exclude_none=True),
+                            finished=False,
+                            finished_chat_message=None,
+                        )
+                    if tool_call.function.arguments:
+                        current_tool_calls[tool_call.index]["function"][
+                            "arguments"
+                        ] += tool_call.function.arguments
+
+            if chunk.choices[0].finish_reason is not None:
+                contents = [TextContent(content=current_content)]
+                has_tool_call = False
+                if len(current_tool_calls) > 0:
+                    has_tool_call = True
+                    for tc in current_tool_calls:
+                        try:
+                            arguments = json.loads(tc["function"]["arguments"])
+                        except json.JSONDecodeError as e:
+                            arguments = f"Exception during JSON decoding: {e}"
+                        contents.append(
+                            ToolCallContent(
+                                tool_call_id=tc["function"]["id"],
+                                tool_call_name=tc["function"]["name"],
+                                tool_call_arguments=arguments,
+                            )
+                        )
+                additional_data = chunk.__dict__
+                additional_data.pop("choices")
+                if additional_data.get("usage") is not None:
+                    additional_data["usage"] = chunk.usage.model_dump()
+                else:
+                    additional_data.pop("usage", None)
+                finished_message = ChatMessage(
+                    id=str(uuid.uuid4()),
+                    role=ChatMessageRole.Assistant,
+                    content=contents,
+                    created_at=datetime.datetime.now(),
+                    updated_at=datetime.datetime.now(),
+                    additional_information=additional_data,
+                )
+                yield StreamingChatMessage(
+                    chunk="",
+                    is_tool_call=has_tool_call,
+                    tool_call=(
+                        contents[-1].model_dump(exclude_none=True)
+                        if has_tool_call
+                        else None
+                    ),
+                    finished=True,
+                    finished_chat_message=finished_message,
+                )
+
+
+class OpenAIChatAPI(ChatAPIProvider):
+    """
+    OpenAI-compatible chat API provider.
+    Works with OpenAI, vLLM, and any OpenAI-compatible endpoint.
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        base_url: str = "https://api.openai.com/v1",
+        provider_identifier: str = "openai",
+        debug_mode: bool = False,
+    ):
+        self.client = OpenAI(api_key=api_key, base_url=base_url)
+        self.model = model
+        self.settings = ProviderSettings(
+            "auto",
+            [
+                SamplerSetting.create_sampler_setting("temperature", 1.0, 0.0),
+                SamplerSetting.create_sampler_setting("top_p", 1.0, 1.0),
+            ],
+        )
+        self.message_converter = OpenAIMessageConverter()
+        self.response_converter = OpenAIResponseConverter()
+        self.debug_mode = debug_mode
+        self.provider_identifier = provider_identifier
+
+    def get_response(
+        self,
+        messages: List[ChatMessage],
+        settings=None,
+        tools: Optional[List[FunctionTool]] = None,
+    ) -> ChatMessage:
+        request_kwargs = self._prepare_request(messages, settings, tools)
+        request_kwargs["stream"] = False
+        response = self.client.chat.completions.create(**request_kwargs)
+        return self.response_converter.from_provider_response(response)
+
+    def get_streaming_response(
+        self,
+        messages: List[ChatMessage],
+        settings=None,
+        tools: Optional[List[FunctionTool]] = None,
+    ) -> Generator[StreamingChatMessage, None, None]:
+        request_kwargs = self._prepare_request(messages, settings, tools)
+        request_kwargs["stream"] = True
+        stream = self.client.chat.completions.create(**request_kwargs)
+        yield from self.response_converter.yield_from_provider(stream)
+
+    def get_default_settings(self):
+        return copy(self.settings)
+
+    def set_default_settings(self, settings) -> None:
+        self.settings = settings
+
+    def get_provider_identifier(self) -> str:
+        return self.provider_identifier
+
+    def _prepare_request(
+        self,
+        messages: List[ChatMessage],
+        settings: ProviderSettings = None,
+        tools: Optional[List[FunctionTool]] = None,
+    ) -> Dict[str, Any]:
+        if settings is None:
+            settings = self.settings
+        return self.message_converter.prepare_request(
+            self.model, messages, settings, tools
+        )
+
+
+class AsyncOpenAIChatAPI(AsyncChatAPIProvider):
+    """Async OpenAI-compatible chat API provider."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        base_url: str = "https://api.openai.com/v1",
+        provider_identifier: str = "openai",
+        debug_mode: bool = False,
+    ):
+        self.client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+        self.model = model
+        self.settings = ProviderSettings(
+            "auto",
+            [
+                SamplerSetting.create_sampler_setting("temperature", 1.0, 0.0),
+                SamplerSetting.create_sampler_setting("top_p", 1.0, 1.0),
+            ],
+        )
+        self.message_converter = OpenAIMessageConverter()
+        self.response_converter = OpenAIResponseConverter()
+        self.debug_mode = debug_mode
+        self.provider_identifier = provider_identifier
+
+    async def get_response(
+        self,
+        messages: List[ChatMessage],
+        settings=None,
+        tools: Optional[List[FunctionTool]] = None,
+    ) -> ChatMessage:
+        request_kwargs = self._prepare_request(messages, settings, tools)
+        request_kwargs["stream"] = False
+        response = await self.client.chat.completions.create(**request_kwargs)
+        return self.response_converter.from_provider_response(response)
+
+    async def get_streaming_response(
+        self,
+        messages: List[ChatMessage],
+        settings=None,
+        tools: Optional[List[FunctionTool]] = None,
+    ) -> AsyncGenerator[StreamingChatMessage, None]:
+        request_kwargs = self._prepare_request(messages, settings, tools)
+        request_kwargs["stream"] = True
+        stream = self.client.chat.completions.create(**request_kwargs)
+        return self.response_converter.async_yield_from_provider(stream)
+
+    def get_default_settings(self):
+        return copy(self.settings)
+
+    def set_default_settings(self, settings) -> None:
+        self.settings = settings
+
+    def get_provider_identifier(self) -> str:
+        return self.provider_identifier
+
+    def _prepare_request(
+        self,
+        messages: List[ChatMessage],
+        settings: ProviderSettings = None,
+        tools: Optional[List[FunctionTool]] = None,
+    ) -> Dict[str, Any]:
+        if settings is None:
+            settings = self.settings
+        return self.message_converter.prepare_request(
+            self.model, messages, settings, tools
+        )

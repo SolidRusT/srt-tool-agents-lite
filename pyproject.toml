@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "srt-tool-agents-lite"
+version = "0.1.0"
+description = "Minimal fork of ToolAgents for OpenAI-compatible function calling with vLLM"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [
+    { name = "SolidRusT Networks", email = "info@solidrust.net" },
+    { name = "Maximilian Winter", email = "maximilian.winter.91@gmail.com" }
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+
+# MINIMAL DEPENDENCIES - No torch, no transformers, no heavy SDKs
+dependencies = [
+    "pydantic>=2.5.0",
+    "openai>=1.0.0",
+    "docstring-parser>=0.15",
+    "httpx>=0.26.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4.0",
+    "pytest-asyncio>=0.23.0",
+    "ruff>=0.1.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/SolidRusT/srt-tool-agents-lite"
+Repository = "https://github.com/SolidRusT/srt-tool-agents-lite"
+"Original Project" = "https://github.com/Maximilian-Winter/ToolAgents"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/srt_tool_agents"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+select = ["E", "W", "F", "I", "B", "C4", "UP"]
+ignore = ["E501", "B008"]
