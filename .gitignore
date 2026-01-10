@@ -72,3 +72,6 @@ dmypy.json
 
 # ruff
 .ruff_cache/
+
+# Claude Code local settings (workstation-specific)
+.claude/settings.local.json
