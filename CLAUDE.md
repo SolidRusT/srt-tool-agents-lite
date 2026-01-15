@@ -314,6 +314,19 @@ print(client.models.list())
 
 ---
 
+## Claude Code Configuration
+
+**Commands** (`.claude/commands/`):
+- No custom commands configured yet
+
+**MCP Tools** (`.mcp.json`):
+- `time` - Date calculations
+- `calculator` - Math operations
+- `github` - PR/issue management
+- `gitea` - Gitea PR/issue management
+
+---
+
 ## Credits
 
 Based on [ToolAgents](https://github.com/Maximilian-Winter/ToolAgents) by Maximilian Winter.
